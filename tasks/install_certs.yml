@@ -17,14 +17,22 @@
 - name: Read a secret
   community.hashi_vault.vault_kv2_get:
     url: "{{ vault_address }}"
-    engine_mount_point: certs/
+    engine_mount_point: certs
     path: "{{ vault_cert_algo }}/{{ subdomain }}"
     auth_method: userpass
-    validate_certs: true
+    validate_certs: "{{ validate_certs | default(true) }}"
     username: "{{ vault_cert_user }}"
     password: "{{ vault_cert_password }}"
   register: vault_secret
-- name: Check directory exists
+- name: Check cert directory exists
+  file:
+    path: "{{ ssl_cert_dir }}"
+    state: directory
+    mode: 0755
+    owner: root
+    group: root
+
+- name: Check backup directory exists
   file:
     path: "{{ ssl_backup_dir }}"
     state: directory
@@ -36,12 +44,7 @@
   shell: "mv -f {{ ssl_cert_dir }}/*.crt {{ ssl_cert_dir }}/*.key {{ ssl_backup_dir }}"
   ignore_errors: true
 
-- name: Set Fact
-  set_fact:
-    fqdn: "{{ inventory_hostname.split('.') }}"
-    cert_dir: "{{ inventory_hostname.split('.')[1:] | join('.') }}/rsa2048/"
-
-- name: Copy private key file
+- name: Copy certificate file
   copy:
     content: "{{ vault_secret.data.data.crt}}"
     #    src: "certificates/{{ cert_dir }}/_.{{ inventory_hostname.split('.')[1:] | join('.') }}.crt"
