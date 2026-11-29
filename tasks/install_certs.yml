@@ -1,75 +1,61 @@
 ---
-# - name: "Install pip via apt"
-#   ansible.builtin.apt:
-#     name: python3-pip
-#     state: present
-#   become: true
-#   ignore_errors: true
-# - name: "Install hvac within a home directory (instead of venv madness...)"
-#   ansible.builtin.pip:
-#     name: hvac
-#     extra_args: --user
-#   ignore_errors: true
-- name: Debug
-  debug:
-    msg: "Rotating certs for {{ subdomain }}"
+# Every module executes on the controller. The restricted key can execute only
+# install-cert, not fact gathering, Python, shell, SFTP, or remote copy modules.
+- name: Deliver a certificate through the forced SSH command
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_python_interpreter: "{{ cert_mgmt_venv_path }}/bin/python3"
+  block:
+    - name: Require the dedicated push identity
+      ansible.builtin.assert:
+        that:
+          - udm_certpush_private_key_file | length > 0
+          - (ansible_port | default(ansible_ssh_port | default(22)) | int) > 0
+          - (ansible_port | default(ansible_ssh_port | default(22)) | int) < 65536
+        fail_msg: Set ANSIBLE_PRIVATE_KEY_FILE or udm_certpush_private_key_file to the dedicated push key.
 
-- name: Read a secret
-  community.hashi_vault.vault_kv2_get:
-    url: "{{ vault_address }}"
-    engine_mount_point: certs
-    path: "{{ vault_cert_algo }}/{{ subdomain }}"
-    auth_method: userpass
-    validate_certs: "{{ validate_certs | default(true) }}"
-    username: "{{ vault_cert_user }}"
-    password: "{{ vault_cert_password }}"
-  register: vault_secret
-- name: Check cert directory exists
-  file:
-    path: "{{ ssl_cert_dir }}"
-    state: directory
-    mode: 0755
-    owner: root
-    group: root
+    - name: Read the UDM secret on the controller
+      community.hashi_vault.vault_kv2_get:
+        url: "{{ vault_address }}"
+        engine_mount_point: certs
+        path: "{{ vault_cert_algo }}/{{ subdomain }}"
+        auth_method: userpass
+        validate_certs: true
+        username: "{{ vault_cert_user }}"
+        password: "{{ vault_cert_password }}"
+      register: vault_secret
+      no_log: true
 
-- name: Check backup directory exists
-  file:
-    path: "{{ ssl_backup_dir }}"
-    state: directory
-    mode: 0755
-    owner: root
-    group: root
-
-- name: Backup certs to directory
-  shell: "mv -f {{ ssl_cert_dir }}/*.crt {{ ssl_cert_dir }}/*.key {{ ssl_backup_dir }}"
-  ignore_errors: true
-
-- name: Copy certificate file
-  copy:
-    content: "{{ vault_secret.data.data.crt}}"
-    #    src: "certificates/{{ cert_dir }}/_.{{ inventory_hostname.split('.')[1:] | join('.') }}.crt"
-    dest: "{{ ssl_cert_dir }}/{{ item }}"
-    owner: root
-    group: root
-    mode: 0644
-  loop:
-    - "unifi-core.crt"
-    - "unifi-core-direct.crt"
-
-- name: Copy private key file
-  copy:
-    #    src: "certificates/{{ cert_dir }}/_.{{ inventory_hostname.split('.')[1:] | join('.') }}.key"
-    content: "{{ vault_secret.data.data.key}}"
-    dest: "{{ ssl_cert_dir }}/{{ item }}"
-    owner: root
-    group: root
-    mode: 0644
-  loop:
-    - "unifi-core.key"
-    - "unifi-core-direct.key"
-
-- name: Restart unifi-core
-  systemd:
-    name: unifi-core
-    state: restarted
-    enabled: yes
+    - name: Send only the fixed install operation and stdin payload
+      ansible.builtin.command:
+        argv:
+          - ssh
+          - -T
+          - -o
+          - BatchMode=yes
+          - -o
+          - IdentitiesOnly=yes
+          - -o
+          - IdentityAgent=none
+          - -o
+          - ClearAllForwardings=yes
+          - -o
+          - ConnectTimeout=10
+          - -o
+          - ServerAliveInterval=15
+          - -o
+          - ServerAliveCountMax=3
+          - -o
+          - "StrictHostKeyChecking={{ 'yes' if udm_certpush_host_key_checking | bool else 'no' }}"
+          - -i
+          - "{{ udm_certpush_private_key_file }}"
+          - -p
+          - "{{ ansible_port | default(ansible_ssh_port | default(22)) | string }}"
+          - "root@{{ ansible_host | default(ansible_ssh_host | default(inventory_hostname)) }}"
+          - install-cert
+        stdin: "{{ {'certificate': vault_secret.data.data.crt, 'private_key': vault_secret.data.data.key} | to_json }}"
+        stdin_add_newline: false
+      register: udm_install
+      changed_when: udm_install.rc == 0 and (udm_install.stdout | from_json).changed
+      no_log: true

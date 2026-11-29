@@ -1,0 +1,117 @@
+"""Admin-only bootstrap helper; executed by Ansible, not installed as an SSH command."""
+import base64
+import json
+import os
+from pathlib import Path
+import shlex
+import stat
+import struct
+import sys
+import tempfile
+
+AUTHORIZED_KEYS = Path("/root/.ssh/authorized_keys")
+CONFIG_DIR = Path("/data/certpush")
+KEY_TYPES = {"ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"}
+
+
+def key_identity(kind, encoded):
+    if kind not in KEY_TYPES:
+        raise ValueError("unsupported SSH key")
+    raw = base64.b64decode(encoded, validate=True)
+    size = struct.unpack_from(">I", raw)[0]
+    if raw[4:4 + size].decode() != kind or len(raw) <= 4 + size:
+        raise ValueError("invalid SSH key")
+    return raw
+
+
+def supplied_key(value):
+    if not isinstance(value, str) or "\n" in value or "\r" in value:
+        raise ValueError("invalid public key line")
+    fields = value.strip().split()
+    return key_identity(fields[0], fields[1])
+
+
+def authorized_identity(line):
+    fields = shlex.shlex(line, posix=True)
+    fields.whitespace_split = True
+    # Parse only options/keytype/blob. SSH key comments are opaque, not shell.
+    for _ in range(2):
+        kind = fields.get_token()
+        if kind in KEY_TYPES:
+            return key_identity(kind, fields.get_token())
+    return None
+
+
+def trusted(path, directory=False):
+    info = path.lstat()
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise ValueError("unsafe setup path")
+    if not directory and info.st_nlink != 1:
+        raise ValueError("unsafe hardlink")
+
+
+def write(path, data):
+    if path.exists() or path.is_symlink():
+        trusted(path)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".certpush-")
+    try:
+        with os.fdopen(fd, "w") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.fchmod(stream.fileno(), 0o600)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def main():
+    try:
+        if os.geteuid() != 0:
+            raise ValueError("admin setup requires root")
+        for directory in {AUTHORIZED_KEYS.parent, CONFIG_DIR}:
+            for parent in (directory, *directory.parents):
+                trusted(parent, directory=True)
+        trusted(AUTHORIZED_KEYS)
+        secondary = AUTHORIZED_KEYS.with_name("authorized_keys2")
+        paths = [AUTHORIZED_KEYS]
+        if secondary.exists() or secondary.is_symlink():
+            trusted(secondary)
+            paths.append(secondary)
+        raw = sys.stdin.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            raise ValueError("oversized setup request")
+        request = json.loads(raw)
+        admin = supplied_key(request["admin_key"])
+        push = supplied_key(request["push_key"])
+        if admin == push:
+            raise ValueError("push key must not be the admin key")
+        before = {path: path.read_text() for path in paths}
+        parsed = {path: [(line, authorized_identity(line)) for line in content.splitlines(keepends=True)]
+                  for path, content in before.items()}
+        if not any(identity == admin for lines in parsed.values() for _, identity in lines):
+            raise ValueError("the separate admin key must already be authorized")
+        after = {path: "".join(line for line, identity in lines if identity != push)
+                 for path, lines in parsed.items()}
+        kept = after[AUTHORIZED_KEYS]
+        after[AUTHORIZED_KEYS] += ("\n" if kept and not kept.endswith("\n") else "")
+        after[AUTHORIZED_KEYS] += 'restrict,command="/data/certpush/install-cert" ' + request["push_key"].strip() + "\n"
+        changed = False
+        # Remove alternative unrestricted authorizations before adding the sole
+        # restricted entry. The separate administrator entry is never removed.
+        for path in reversed(paths):
+            if before[path] != after[path] or stat.S_IMODE(path.stat().st_mode) != 0o600:
+                write(CONFIG_DIR / (path.name + ".backup"), before[path])
+                write(path, after[path])
+                changed = True
+        print(json.dumps({"changed": changed}))
+        return 0
+    except Exception:
+        print("key setup rejected; verify separate admin/push keys and root-owned paths", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

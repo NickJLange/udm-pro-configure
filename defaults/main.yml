@@ -1,5 +1,7 @@
 ---
-ssl_cert_dir: "/data/unifi-core/config/"
-ssl_backup_dir: "{{ ssl_cert_dir }}/backup/"
 vault_cert_user: "letsencrypt"
 vault_cert_algo: "rsa2048"
+cert_mgmt_venv_path: "{{ lookup('env', 'VENV_PATH') | default(playbook_dir + '/../.venv', true) }}"
+udm_certpush_hostname: "{{ subdomain | default(inventory_hostname) }}"
+udm_certpush_private_key_file: "{{ lookup('env', 'ANSIBLE_PRIVATE_KEY_FILE') }}"
+udm_certpush_host_key_checking: "{{ lookup('env', 'ANSIBLE_HOST_KEY_CHECKING') | default('true', true) | bool }}"
