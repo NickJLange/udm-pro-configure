@@ -58,7 +58,7 @@ Unchanged contents do not restart UniFi. Changed contents restart only `unifi-co
 
 ## Local verification
 
-Build the controller image from `overlord/internal_cert_management/Containerfile`, selecting the appropriate `LEGO_ARCH` for the build machine. Run the behavior tests as root only in a disposable Linux container:
+These commands run from the **Overlord checkout** that contains this role as a submodule (`private-smart-home-ansible`); the controller `Containerfile`, the playbooks and the inventory harness referenced below live there, not in this repository. Build the controller image from `overlord/internal_cert_management/Containerfile`, selecting the appropriate `LEGO_ARCH` for the build machine. Run the behavior tests as root only in a disposable Linux container:
 
 ```bash
 podman run --rm -v "$PWD:/role:ro" -w /role "$CONTROLLER_IMAGE" \

@@ -11,8 +11,10 @@
       ansible.builtin.assert:
         that:
           - udm_certpush_private_key_file | length > 0
-          - (ansible_port | default(ansible_ssh_port | default(22)) | int) > 0
-          - (ansible_port | default(ansible_ssh_port | default(22)) | int) < 65536
+          # Delegated tasks resolve connection variables from the delegate
+          # (localhost); read the UDM's address and port explicitly.
+          - (hostvars[inventory_hostname].ansible_port | default(hostvars[inventory_hostname].ansible_ssh_port | default(22)) | int) > 0
+          - (hostvars[inventory_hostname].ansible_port | default(hostvars[inventory_hostname].ansible_ssh_port | default(22)) | int) < 65536
         fail_msg: Set ANSIBLE_PRIVATE_KEY_FILE or udm_certpush_private_key_file to the dedicated push key.
 
     - name: Read the UDM secret on the controller
@@ -40,6 +42,12 @@
           - IdentityAgent=none
           - -o
           - ClearAllForwardings=yes
+          - -F
+          - /dev/null
+          - -o
+          - ControlMaster=no
+          - -o
+          - ControlPath=none
           - -o
           - ConnectTimeout=10
           - -o
@@ -51,8 +59,8 @@
           - -i
           - "{{ udm_certpush_private_key_file }}"
           - -p
-          - "{{ ansible_port | default(ansible_ssh_port | default(22)) | string }}"
-          - "root@{{ ansible_host | default(ansible_ssh_host | default(inventory_hostname)) }}"
+          - "{{ hostvars[inventory_hostname].ansible_port | default(hostvars[inventory_hostname].ansible_ssh_port | default(22)) | string }}"
+          - "root@{{ hostvars[inventory_hostname].ansible_host | default(hostvars[inventory_hostname].ansible_ssh_host | default(inventory_hostname)) }}"
           - install-cert
         stdin: "{{ {'certificate': vault_secret.data.data.crt, 'private_key': vault_secret.data.data.key} | to_json }}"
         stdin_add_newline: false

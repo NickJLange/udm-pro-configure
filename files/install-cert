@@ -45,13 +45,15 @@ def regular_file(path, optional=False):
     return True
 
 
-def command(args, data=None, timeout=15):
-    # Never return stderr: OpenSSL diagnostics can include untrusted input.
+def command(args, data=None, timeout=15, include_stderr=False):
+    # Never return stderr to callers that echo it: OpenSSL diagnostics can
+    # include untrusted input. Callers that only search it may ask for it.
     result = subprocess.run(args, input=data, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, env=ENV, timeout=timeout)
+                            stderr=subprocess.PIPE if include_stderr else subprocess.DEVNULL,
+                            env=ENV, timeout=timeout)
     if result.returncode:
         raise ValueError("validation or service command failed")
-    return result.stdout
+    return result.stdout if not include_stderr else result.stdout + result.stderr
 
 
 def unique_object(pairs):
@@ -137,7 +139,12 @@ def install(payload):
                  "-purpose", "sslserver", "-verify_hostname", hostname, str(crt)])
         cert_public = command([OPENSSL, "x509", "-in", str(crt), "-noout", "-pubkey"])
         cert_public = command([OPENSSL, "pkey", "-pubin", "-outform", "DER"], cert_public)
-        command([OPENSSL, "pkey", "-check", "-noout", "-in", str(key), "-passin", "pass:"])
+        checked = command([OPENSSL, "pkey", "-check", "-noout", "-in", str(key), "-passin", "pass:"],
+                          include_stderr=True)
+        # OpenSSL 1.1.1 reports an invalid key on stderr and still exits zero;
+        # require the positive check result, not just a clean exit status.
+        if b"Key is invalid" in checked:
+            raise ValueError("private key parameters are invalid")
         key_public = command([OPENSSL, "pkey", "-in", str(key), "-passin", "pass:",
                               "-pubout", "-outform", "DER"])
         if cert_public != key_public:
@@ -162,11 +169,31 @@ def install(payload):
                 if content is not None:
                     stage_file(staging / ("restore-" + name), content)
                     stage_file(staging / ("backup-" + name), content)
-            for name, content in old.items():
-                if content is not None:
-                    os.replace(staging / ("backup-" + name), backup / name)
-                else:
-                    (backup / name).unlink(missing_ok=True)
+            # Publish the backup as one step: if any rename fails, restore the
+            # previous backup entries before failing, so backup/ stays whole.
+            prior_backup = {}
+            for name in old:
+                try:
+                    prior_backup[name] = (backup / name).read_bytes()
+                except FileNotFoundError:
+                    prior_backup[name] = None
+            try:
+                for name, content in old.items():
+                    if content is not None:
+                        os.replace(staging / ("backup-" + name), backup / name)
+                    else:
+                        (backup / name).unlink(missing_ok=True)
+            except Exception:
+                for name, prior in prior_backup.items():
+                    try:
+                        if prior is None:
+                            (backup / name).unlink(missing_ok=True)
+                        else:
+                            stage_file(staging / ("prior-" + name), prior)
+                            os.replace(staging / ("prior-" + name), backup / name)
+                    except Exception:
+                        pass
+                raise
             try:
                 for name in NAMES:
                     os.replace(staging / name, CERT_DIR / name)
@@ -176,14 +203,20 @@ def install(payload):
             except Exception:
                 recovered = True
                 # Attempt every restore even if one fails; report incomplete recovery.
-                for name, content in old.items():
-                    try:
-                        if content is None:
-                            (CERT_DIR / name).unlink(missing_ok=True)
-                        else:
-                            os.replace(staging / ("restore-" + name), CERT_DIR / name)
-                    except Exception:
-                        recovered = False
+                # A termination signal between restores must not skip the
+                # remaining attempts: finish the loop and the recovery restart,
+                # then the summary below reports the accurate outcome.
+                try:
+                    for name, content in old.items():
+                        try:
+                            if content is None:
+                                (CERT_DIR / name).unlink(missing_ok=True)
+                            else:
+                                os.replace(staging / ("restore-" + name), CERT_DIR / name)
+                        except Exception:
+                            recovered = False
+                except Exception:
+                    recovered = False
                 try:
                     restart(old[NAMES[0]], hostname)
                 except Exception:

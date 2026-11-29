@@ -226,7 +226,10 @@ esac
         self.assertFalse(self.events.exists())
 
     def test_lock_denies_concurrent_install_without_touching_live_state(self):
-        with (self.config_dir / "install.lock").open("w") as lock:
+        # 0600 so the denial is the lock itself, not the unsafe-file check.
+        lock_fd = os.open(self.config_dir / "install.lock",
+                          os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(lock_fd, "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             status, out = self.invoke(self.payload())
         self.assertNotEqual(status, 0, out)

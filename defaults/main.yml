@@ -4,4 +4,7 @@ vault_cert_algo: "rsa2048"
 cert_mgmt_venv_path: "{{ lookup('env', 'VENV_PATH') | default(playbook_dir + '/../.venv', true) }}"
 udm_certpush_hostname: "{{ subdomain | default(inventory_hostname) }}"
 udm_certpush_private_key_file: "{{ lookup('env', 'ANSIBLE_PRIVATE_KEY_FILE') }}"
-udm_certpush_host_key_checking: "{{ lookup('env', 'ANSIBLE_HOST_KEY_CHECKING') | default('true', true) | bool }}"
+# Host-key verification is strict for delivering private keys, independently of
+# any controller-wide ANSIBLE_HOST_KEY_CHECKING setting. Provision the device's
+# host key, or set this variable explicitly (test fixtures only) to opt out.
+udm_certpush_host_key_checking: true

@@ -7,11 +7,11 @@ ROLE=$(cd "$(dirname "$0")/.." && pwd)
 ANSIBLE_REPO=$(cd "$ROLE/../.." && pwd)
 WORK=$(mktemp -d)
 NAME="udm-restricted-$$"
-NET="$NAME-net"; ENDPOINT="$NAME-device"; VAULT="$NAME-vault"; CONTROLLER="$NAME-controller"
+NET="$NAME-net"; DEVNET="$NAME-dev"; ENDPOINT="$NAME-device"; VAULT="$NAME-vault"; CONTROLLER="$NAME-controller"
 IMAGE="localhost/$NAME-device"
 cleanup() {
     podman rm -f "$CONTROLLER" "$ENDPOINT" "$VAULT" >/dev/null 2>&1 || true
-    podman network rm "$NET" >/dev/null 2>&1 || true
+    podman network rm "$NET" "$DEVNET" >/dev/null 2>&1 || true
     podman image rm "$IMAGE" >/dev/null 2>&1 || true
     rm -rf "$WORK"
 }
@@ -70,11 +70,14 @@ esac
 EOF
 podman build -q --build-arg "CONTROLLER_IMAGE=$CONTROLLER_IMAGE" -t "$IMAGE" "$WORK"
 podman network create "$NET" >/dev/null
-podman run -d --name "$ENDPOINT" --network "$NET" --network-alias device "$IMAGE" >/dev/null
+# The device is alone on an internal DEVNET: it cannot reach Vault even by a
+# wrong name or a raw IP.
+podman network create --internal "$DEVNET" >/dev/null
+podman run -d --name "$ENDPOINT" --network "$DEVNET" --network-alias device "$IMAGE" >/dev/null
 podman run -d --name "$VAULT" --network "$NET" --network-alias vault --network-alias vault-wrong \
     -e VAULT_DEV_ROOT_TOKEN_ID=test-only-token -e VAULT_ADDR=https://127.0.0.1:8200 \
     -e VAULT_CACERT=/tmp/vault-ca.pem -e VAULT_TOKEN=test-only-token \
-    -v "$WORK:/fixtures:ro" docker.io/hashicorp/vault:latest \
+    -v "$WORK:/fixtures:ro" docker.io/hashicorp/vault:1.15.6 \
     server -dev -dev-tls -dev-tls-san=vault -dev-tls-cert-dir=/tmp \
     -dev-listen-address=0.0.0.0:8200 >/dev/null
 for attempt in $(seq 1 30); do
@@ -96,10 +99,13 @@ vault_address: https://vault:8200
 vault_cert_user: reader
 vault_cert_password: fixture-only-password
 cert_mgmt_venv_path: /usr/local
+# Explicit fixture-only opt-out; the role default is strict checking, which a
+# later pass exercises with a provisioned device host key.
+udm_certpush_host_key_checking: false
 EOF
 podman cp "$VAULT:/tmp/vault-ca.pem" "$WORK/vault-ca.crt"
 printf '[defaults]\nhost_key_checking=False\n' > "$WORK/ansible.cfg"
-podman run -d --name "$CONTROLLER" --network "$NET" \
+podman run -d --name "$CONTROLLER" --network "$NET,$DEVNET" \
     -e ANSIBLE_CONFIG=/fixtures/ansible.cfg -e ANSIBLE_ROLES_PATH=/ansible/roles \
     -e ANSIBLE_HOST_KEY_CHECKING=False -e ANSIBLE_PRIVATE_KEY_FILE=/root/push \
     -e REQUESTS_CA_BUNDLE=/fixtures/vault-ca.crt \
@@ -109,6 +115,13 @@ podman exec "$CONTROLLER" sh -c 'cp /fixtures/admin /root/admin; cp /fixtures/pu
 # The endpoint cannot contact Vault and has no /root/venv. Only the controller may read secrets.
 podman exec "$ENDPOINT" sh -c 'echo "127.0.0.1 vault" >> /etc/hosts; test ! -e /root/venv/bin/python3'
 podman exec "$ENDPOINT" /usr/bin/python3 -I -c 'import importlib.util; assert importlib.util.find_spec("hvac") is None'
+# Prove the isolation: only the controller can connect to Vault, even by raw IP.
+VAULT_IP=$(podman inspect -f "{{ (index .NetworkSettings.Networks \"$NET\").IPAddress }}" "$VAULT")
+podman exec "$CONTROLLER" python3 -c "import socket; socket.create_connection(('$VAULT_IP', 8200), timeout=5).close()"
+if podman exec "$ENDPOINT" timeout 5 bash -c "exec 3<>/dev/tcp/$VAULT_IP/8200" 2>/dev/null; then
+    echo 'FAIL: endpoint can reach Vault' >&2
+    exit 1
+fi
 setup() {
     podman exec "$CONTROLLER" ansible-playbook -i /fixtures/inventory --private-key /root/admin \
         -e @/fixtures/vars.yml -e @/fixtures/keys.json \
@@ -131,6 +144,13 @@ check_files() {
     done
 }
 setup
+# authorized_keys2 loses its unrestricted push entry; its backup keeps it.
+PUSH_BLOB=$(cut -d' ' -f2 "$WORK/push.pub")
+if podman exec "$ENDPOINT" grep -F "$PUSH_BLOB" /root/.ssh/authorized_keys2 >/dev/null 2>&1; then
+    echo 'FAIL: push key still authorized in authorized_keys2' >&2
+    exit 1
+fi
+podman exec "$ENDPOINT" grep -qF "$PUSH_BLOB" /data/certpush/authorized_keys2.backup
 setup > "$WORK/setup-repeat.log"
 grep -q 'changed=0' "$WORK/setup-repeat.log"
 podman exec "$ENDPOINT" sh -c 'test "$(stat -c %a /usr)" = 775'
@@ -145,10 +165,21 @@ if podman exec "$CONTROLLER" sftp -b /dev/null -o BatchMode=yes -o StrictHostKey
     -i /root/push root@device; then
     echo 'FAIL: allowed SFTP subsystem' >&2; exit 1
 fi
-if podman exec "$CONTROLLER" ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ExitOnForwardFailure=yes \
-    -N -R 0:localhost:22 -i /root/push root@device; then
-    echo 'FAIL: allowed forwarding' >&2; exit 1
+set +e
+podman exec "$CONTROLLER" timeout 15 ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ExitOnForwardFailure=yes \
+    -N -R 0:localhost:22 -i /root/push root@device > "$WORK/fwd.log" 2>&1
+fwd_rc=$?
+set -e
+if [ "$fwd_rc" -eq 0 ]; then
+    echo 'FAIL: allowed forwarding' >&2
+    exit 1
 fi
+# A hang (timeout) or transport failure is not proof of denial; require the
+# explicit forwarding refusal from sshd.
+grep -q 'forwarding failed' "$WORK/fwd.log" || {
+    echo "FAIL: forwarding test inconclusive (rc=$fwd_rc)" >&2
+    exit 1
+}
 # -tt requests a real PTY; OpenSSH must report allocation denied.
 podman exec "$CONTROLLER" ssh -tt -o BatchMode=yes -o StrictHostKeyChecking=no -i /root/push \
     root@device id > "$WORK/pty.log" 2>&1 || true
@@ -158,6 +189,11 @@ push
 check_files v1
 push > "$WORK/repeat.log"
 grep -q 'changed=0' "$WORK/repeat.log"
+test "$(podman exec "$ENDPOINT" cat /data/restarts | wc -l | tr -d ' ')" = 1
+# With the device host key provisioned, strict host-key verification delivers too.
+podman exec "$CONTROLLER" sh -c 'mkdir -p /root/.ssh && chmod 700 /root/.ssh && ssh-keyscan -t ed25519 device >> /root/.ssh/known_hosts'
+push -e udm_certpush_host_key_checking=true > "$WORK/strict.log"
+grep -q 'changed=0' "$WORK/strict.log"
 test "$(podman exec "$ENDPOINT" cat /data/restarts | wc -l | tr -d ' ')" = 1
 seed v2
 push
