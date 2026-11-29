@@ -217,4 +217,14 @@ check_files v2
 podman exec "$VAULT" vault kv delete certs/rsa2048/udm.east.example.test >/dev/null
 if push; then echo 'FAIL: missing Vault secret was hidden' >&2; exit 1; fi
 check_files v2
+# A missing push key file must fail the preflight: OpenSSH drops a nonexistent
+# -i file and would fall back to default identities such as the admin key.
+podman exec "$CONTROLLER" sh -c 'mkdir -p /root/.ssh && chmod 700 /root/.ssh && cp /root/admin /root/.ssh/id_ed25519 && chmod 0600 /root/.ssh/id_ed25519'
+restarts_before=$(podman exec "$ENDPOINT" cat /data/restarts | wc -l | tr -d ' ')
+if push -e udm_certpush_private_key_file=/nonexistent/certpush-key > "$WORK/missing-key.log" 2>&1; then
+    echo 'FAIL: a missing push key fell back to another identity' >&2; exit 1
+fi
+grep -q 'push key file must exist' "$WORK/missing-key.log"
+test "$restarts_before" = "$(podman exec "$ENDPOINT" cat /data/restarts | wc -l | tr -d ' ')"
+check_files v2
 echo 'PASS: bootstrap/repeat, restricted SSH/PTY/forwarding, controller-only Vault, install/rotate/repeat, rollback, live TLS, failure propagation'

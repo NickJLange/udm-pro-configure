@@ -183,7 +183,8 @@ def install(payload):
                         os.replace(staging / ("backup-" + name), backup / name)
                     else:
                         (backup / name).unlink(missing_ok=True)
-            except Exception:
+            except Exception as failure:
+                backup_restored = True
                 for name, prior in prior_backup.items():
                     try:
                         if prior is None:
@@ -192,7 +193,10 @@ def install(payload):
                             stage_file(staging / ("prior-" + name), prior)
                             os.replace(staging / ("prior-" + name), backup / name)
                     except Exception:
-                        pass
+                        backup_restored = False
+                if not backup_restored:
+                    raise RuntimeError(
+                        "rotation failed; backup publication failed and the previous backup could not be fully restored") from failure
                 raise
             try:
                 for name in NAMES:
@@ -202,10 +206,17 @@ def install(payload):
                     raise ValueError("installed files changed unexpectedly")
             except Exception:
                 recovered = True
-                # Attempt every restore even if one fails; report incomplete recovery.
-                # A termination signal between restores must not skip the
-                # remaining attempts: finish the loop and the recovery restart,
-                # then the summary below reports the accurate outcome.
+                # Attempt every restore even if one fails; report incomplete
+                # recovery. Handled termination signals must not abort recovery
+                # midway: ignore them until every restore and the recovery
+                # restart have run, then the summary below reports the accurate
+                # outcome.
+                previous_handlers = {}
+                for sig in [signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT]:
+                    try:
+                        previous_handlers[sig] = signal.signal(sig, signal.SIG_IGN)
+                    except (OSError, ValueError):
+                        pass
                 try:
                     for name, content in old.items():
                         try:
@@ -215,12 +226,16 @@ def install(payload):
                                 os.replace(staging / ("restore-" + name), CERT_DIR / name)
                         except Exception:
                             recovered = False
-                except Exception:
-                    recovered = False
-                try:
-                    restart(old[NAMES[0]], hostname)
-                except Exception:
-                    recovered = False
+                    try:
+                        restart(old[NAMES[0]], hostname)
+                    except Exception:
+                        recovered = False
+                finally:
+                    for sig, handler in previous_handlers.items():
+                        try:
+                            signal.signal(sig, handler)
+                        except (OSError, ValueError):
+                            pass
                 if not recovered:
                     raise RuntimeError("rotation failed; recovery incomplete") from None
                 raise RuntimeError("rotation failed; previous files and service restored") from None

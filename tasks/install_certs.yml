@@ -17,6 +17,15 @@
           - (hostvars[inventory_hostname].ansible_port | default(hostvars[inventory_hostname].ansible_ssh_port | default(22)) | int) < 65536
         fail_msg: Set ANSIBLE_PRIVATE_KEY_FILE or udm_certpush_private_key_file to the dedicated push key.
 
+    - name: Require the push key file to exist on the controller
+      ansible.builtin.assert:
+        that:
+          - (udm_certpush_private_key_file | expanduser) is file
+        fail_msg: >-
+          The push key file must exist: OpenSSH drops a nonexistent -i file and
+          falls back to default identities, which could authenticate as the
+          administrator instead of the restricted push key.
+
     - name: Read the UDM secret on the controller
       community.hashi_vault.vault_kv2_get:
         url: "{{ vault_address }}"

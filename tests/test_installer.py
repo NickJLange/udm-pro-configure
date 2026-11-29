@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import socket
 import ssl
+import signal
 import subprocess
 import tempfile
 import threading
@@ -321,6 +322,61 @@ esac
         self.assertTrue(triggered)
         self.assertNotEqual(status, 0, out)
         self.assertEqual(self.installed(), self.old)
+
+    def test_backup_publication_and_restore_failures_are_both_reported(self):
+        replace, stage_file = os.replace, self.installer.stage_file
+        # A previous generation must exist so the publication rollback actually
+        # stages and restores prior entries.
+        backup = self.cert_dir / "backup"
+        backup.mkdir()
+        for name in NAMES:
+            (backup / name).write_bytes(self.old[name])
+        def fail_backup_publication(src, dest):
+            if Path(dest) == backup / NAMES[0]:
+                raise OSError("injected backup publication failure")
+            return replace(src, dest)
+        def fail_prior_restore(path, *args, **kwargs):
+            if "prior-" in str(path):
+                raise OSError("injected restore staging failure")
+            return stage_file(path, *args, **kwargs)
+        with mock.patch.object(self.installer.os, "replace", side_effect=fail_backup_publication), \
+                mock.patch.object(self.installer, "stage_file", side_effect=fail_prior_restore):
+            status, out = self.invoke(self.payload())
+        self.assertNotEqual(status, 0, out)
+        self.assertEqual(self.installed(), self.old)
+        self.assertIn("previous backup could not be fully restored", out)
+
+    def test_signal_during_rollback_completes_every_restore(self):
+        replace = os.replace
+        triggered = False
+        restored = []
+        def fail_once(src, dest):
+            nonlocal triggered
+            if Path(dest) == self.cert_dir / NAMES[1] and not triggered:
+                triggered = True
+                raise OSError("simulated rotation failure")
+            return replace(src, dest)
+        def record_and_signal(src, dest):
+            result = fail_once(src, dest)
+            restored.append(f"{Path(src).name}->{Path(dest).name}")
+            if triggered and sum(name.startswith("restore-") for name in restored) == 1:
+                # Delivered while recovery runs; the deferral must ignore it.
+                os.kill(os.getpid(), signal.SIGTERM)
+            return result
+        prior = signal.getsignal(signal.SIGTERM)
+        # The test process itself must survive if the deferral window is missed.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGTERM, prior)
+        with mock.patch.object(self.installer.os, "replace", side_effect=record_and_signal):
+            status, out = self.invoke(self.payload())
+        self.assertTrue(triggered)
+        self.assertNotEqual(status, 0, out)
+        self.assertEqual(self.installed(), self.old)
+        self.assertIn("previous files and service restored", out)
+        for name in NAMES:
+            self.assertTrue(any(entry.startswith("restore-" + name + "->")
+                                for entry in restored),
+                            f"restore of {name} did not run: {restored}")
 
 
 class KeySetupTests(unittest.TestCase):

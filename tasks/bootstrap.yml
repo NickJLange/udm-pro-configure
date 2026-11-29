@@ -30,6 +30,34 @@
             assert settings['authorizedkeysfile'].split() == ['.ssh/authorized_keys', '.ssh/authorized_keys2'], 'Nonstandard SSH key sources need explicit review'
             assert settings['authorizedkeyscommand'] == 'none', 'External key authorization needs explicit review'
         assert configs[0] == configs[1], 'Connection-specific SSH key-source overrides need explicit review'
+        # No effective check can enumerate every permitted client address, so
+        # reject key-source overrides anywhere in the configuration, including
+        # included files: with no AuthorizedKeysFile/AuthorizedKeysCommand
+        # directive anywhere, sshd uses the standard sources for every
+        # connection.
+        import glob
+        ssh_dir = pathlib.Path('/etc/ssh')
+        scanned = set()
+        def scan_config(path, depth=0):
+            if path in scanned or depth > 16:
+                return
+            scanned.add(path)
+            for raw in path.read_text(errors='replace').splitlines():
+                line = raw.split('#', 1)[0].strip()
+                if not line:
+                    continue
+                parts = line.split(None, 1)
+                token = parts[0].lower()
+                if token in ('authorizedkeysfile', 'authorizedkeyscommand'):
+                    raise AssertionError(f'Authorization-source override needs explicit review: {line} ({path})')
+                if token == 'include' and len(parts) > 1:
+                    for pattern in parts[1].split():
+                        target = pathlib.Path(pattern)
+                        if not target.is_absolute():
+                            target = ssh_dir / target
+                        for included in sorted(glob.glob(str(target))):
+                            scan_config(pathlib.Path(included), depth + 1)
+        scan_config(ssh_dir / 'sshd_config')
         for name in ['/usr/bin/python3', '/usr/bin/openssl', '/bin/systemctl']:
             p = pathlib.Path(name).resolve(strict=True)
             assert os.access(p, os.X_OK)
