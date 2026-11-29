@@ -41,7 +41,7 @@ Controller variables:
 - `vault_address`, `vault_cert_user` (default `letsencrypt`), `vault_cert_password`, and `subdomain`.
 - `cert_mgmt_venv_path`: controller Python environment; defaults to `VENV_PATH`, then the repository `.venv`.
 - `udm_certpush_private_key_file`: dedicated private-key path; defaults to `ANSIBLE_PRIVATE_KEY_FILE` and must not be empty. SSH uses only this identity, not the administrator's agent.
-- `udm_certpush_host_key_checking`: defaults to `ANSIBLE_HOST_KEY_CHECKING`, or true when unset. With checking enabled, provision the device host key in the controller's known_hosts first. Prefer checking enabled; disabling Vault TLS validation is not supported.
+- `udm_certpush_host_key_checking`: strict (`true`) by default regardless of any controller-wide `ANSIBLE_HOST_KEY_CHECKING` setting; only an explicit role-variable override disables it (intended for test fixtures). With checking enabled, provision the device host key in the controller's known_hosts first. Prefer checking enabled; disabling Vault TLS validation is not supported.
 - Device address/port come from its existing inventory host variables. The SSH user is explicitly root.
 
 `update_udm.sh` remains the orchestrator. `SUBDOMAINS_UDM_EXCLUDE` still controls production participation; deploying source does not require enabling an unprovisioned site. Bootstrap and test each real inventory device before removing its exclusion.

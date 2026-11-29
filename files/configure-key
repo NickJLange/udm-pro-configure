@@ -46,14 +46,15 @@ def authorized_identity(line):
     fields.whitespace_split = True
     # Parse only options/keytype/blob. SSH key comments are opaque, not shell.
     # OpenSSH skips malformed key records; preserve such lines without treating
-    # them as identities.
-    for _ in range(2):
-        kind = fields.get_token()
-        if kind in ADMIN_KEY_TYPES:
-            try:
+    # them as identities. A malformed option (for example an unterminated
+    # quote) must also preserve the record, so the token reads are guarded too.
+    try:
+        for _ in range(2):
+            kind = fields.get_token()
+            if kind in ADMIN_KEY_TYPES:
                 return key_identity(kind, fields.get_token(), ADMIN_KEY_TYPES)
-            except Exception:
-                return None
+    except Exception:
+        return None
     return None
 
 
@@ -148,10 +149,13 @@ def main():
             for path in changed_paths:
                 write(CONFIG_DIR / (path.name + ".backup"), before[path])
             # Stage every replacement before publishing any of them; a failure
-            # during publication restores earlier files from their backups.
+            # during staging or publication removes the staged files and
+            # restores earlier files from their backups.
             pre_existing = [existing(path) for path in changed_paths]
-            staged = [(path, stage(path, after[path])) for path in changed_paths]
+            staged = []
             try:
+                for path in changed_paths:
+                    staged.append((path, stage(path, after[path])))
                 for path, name in staged:
                     os.replace(name, path)
                     changed = True

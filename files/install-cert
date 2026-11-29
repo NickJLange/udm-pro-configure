@@ -154,70 +154,79 @@ def install(payload):
         if contents == old:
             ready(contents[NAMES[0]], hostname)
             return False
-        backup = CERT_DIR / "backup"
-        if not backup.exists() and not backup.is_symlink():
-            backup.mkdir(mode=0o700)
-        trusted_directory(backup)
-        # Allocate and fsync every replacement, backup and rollback copy before
-        # touching live files. Recovery needs only same-filesystem renames.
-        with tempfile.TemporaryDirectory(prefix=".certpush-", dir=CERT_DIR) as staging:
-            staging = Path(staging)
-            for name, content in contents.items():
-                stage_file(staging / name, content)
-            for name, content in old.items():
-                regular_file(backup / name, optional=True)
-                if content is not None:
-                    stage_file(staging / ("restore-" + name), content)
-                    stage_file(staging / ("backup-" + name), content)
-            # Publish the backup as one step: if any rename fails, restore the
-            # previous backup entries before failing, so backup/ stays whole.
-            prior_backup = {}
-            for name in old:
-                try:
-                    prior_backup[name] = (backup / name).read_bytes()
-                except FileNotFoundError:
-                    prior_backup[name] = None
+        # Defer handled termination signals for the whole rotation: between any
+        # two file changes or restores a delivered signal must not abort the
+        # sequence, and the recovery summary must always be reported. A
+        # process-directed signal can be delivered to any thread, so masking
+        # the main thread is not enough — the deferring handler records without
+        # raising, and the previous handlers return afterwards. An abort before
+        # any file change is safe, so only the mutation phase is covered.
+        rotation_signals = [signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT]
+        deferred = []
+        def defer_signal(signum, frame):
+            deferred.append(signum)
+        previous_handlers = {}
+        for sig in rotation_signals:
             try:
+                previous_handlers[sig] = signal.signal(sig, defer_signal)
+            except (OSError, ValueError):
+                pass
+        try:
+            backup = CERT_DIR / "backup"
+            if not backup.exists() and not backup.is_symlink():
+                backup.mkdir(mode=0o700)
+            trusted_directory(backup)
+            # Allocate and fsync every replacement, backup and rollback copy before
+            # touching live files. Recovery needs only same-filesystem renames.
+            with tempfile.TemporaryDirectory(prefix=".certpush-", dir=CERT_DIR) as staging:
+                staging = Path(staging)
+                for name, content in contents.items():
+                    stage_file(staging / name, content)
                 for name, content in old.items():
+                    regular_file(backup / name, optional=True)
                     if content is not None:
-                        os.replace(staging / ("backup-" + name), backup / name)
-                    else:
-                        (backup / name).unlink(missing_ok=True)
-            except Exception as failure:
-                backup_restored = True
-                for name, prior in prior_backup.items():
+                        stage_file(staging / ("restore-" + name), content)
+                        stage_file(staging / ("backup-" + name), content)
+                # Publish the backup as one step: if any rename fails, restore the
+                # previous backup entries before failing, so backup/ stays whole.
+                prior_backup = {}
+                for name in old:
                     try:
-                        if prior is None:
-                            (backup / name).unlink(missing_ok=True)
-                        else:
-                            stage_file(staging / ("prior-" + name), prior)
-                            os.replace(staging / ("prior-" + name), backup / name)
-                    except Exception:
-                        backup_restored = False
-                if not backup_restored:
-                    raise RuntimeError(
-                        "rotation failed; backup publication failed and the previous backup could not be fully restored") from failure
-                raise
-            try:
-                for name in NAMES:
-                    os.replace(staging / name, CERT_DIR / name)
-                restart(contents[NAMES[0]], hostname)
-                if any((CERT_DIR / name).read_bytes() != content for name, content in contents.items()):
-                    raise ValueError("installed files changed unexpectedly")
-            except Exception:
-                recovered = True
-                # Attempt every restore even if one fails; report incomplete
-                # recovery. Handled termination signals must not abort recovery
-                # midway: ignore them until every restore and the recovery
-                # restart have run, then the summary below reports the accurate
-                # outcome.
-                previous_handlers = {}
-                for sig in [signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT]:
-                    try:
-                        previous_handlers[sig] = signal.signal(sig, signal.SIG_IGN)
-                    except (OSError, ValueError):
-                        pass
+                        prior_backup[name] = (backup / name).read_bytes()
+                    except FileNotFoundError:
+                        prior_backup[name] = None
                 try:
+                    for name, content in old.items():
+                        if content is not None:
+                            os.replace(staging / ("backup-" + name), backup / name)
+                        else:
+                            (backup / name).unlink(missing_ok=True)
+                except Exception as failure:
+                    backup_restored = True
+                    for name, prior in prior_backup.items():
+                        try:
+                            if prior is None:
+                                (backup / name).unlink(missing_ok=True)
+                            else:
+                                stage_file(staging / ("prior-" + name), prior)
+                                os.replace(staging / ("prior-" + name), backup / name)
+                        except Exception:
+                            backup_restored = False
+                    if not backup_restored:
+                        raise RuntimeError(
+                            "rotation failed; backup publication failed and the previous backup could not be fully restored") from failure
+                    raise
+                try:
+                    for name in NAMES:
+                        os.replace(staging / name, CERT_DIR / name)
+                    restart(contents[NAMES[0]], hostname)
+                    if any((CERT_DIR / name).read_bytes() != content for name, content in contents.items()):
+                        raise ValueError("installed files changed unexpectedly")
+                except Exception:
+                    recovered = True
+                    # Attempt every restore even if one fails; report incomplete
+                    # recovery. Signals are blocked for the whole rotation, so a
+                    # termination signal cannot abort this loop midway.
                     for name, content in old.items():
                         try:
                             if content is None:
@@ -230,15 +239,15 @@ def install(payload):
                         restart(old[NAMES[0]], hostname)
                     except Exception:
                         recovered = False
-                finally:
-                    for sig, handler in previous_handlers.items():
-                        try:
-                            signal.signal(sig, handler)
-                        except (OSError, ValueError):
-                            pass
-                if not recovered:
-                    raise RuntimeError("rotation failed; recovery incomplete") from None
-                raise RuntimeError("rotation failed; previous files and service restored") from None
+                    if not recovered:
+                        raise RuntimeError("rotation failed; recovery incomplete") from None
+                    raise RuntimeError("rotation failed; previous files and service restored") from None
+        finally:
+            for sig, handler in previous_handlers.items():
+                try:
+                    signal.signal(sig, handler)
+                except (OSError, ValueError):
+                    pass
     return True
 
 
