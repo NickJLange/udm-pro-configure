@@ -1,0 +1,117 @@
+---
+# Administrative SSH only. The restricted key cannot run this task file.
+- name: Require separate push and existing administrator public keys
+  ansible.builtin.assert:
+    that:
+      - udm_certpush_public_key | default('') | length > 0
+      - udm_certpush_admin_public_key | default('') | length > 0
+      - udm_certpush_hostname is match('^[A-Za-z0-9][A-Za-z0-9.-]*$')
+    fail_msg: Supply the device hostname and distinct push/admin public keys.
+
+- name: Check appliance tools and trusted installation paths before changes
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -c
+      - |
+        import os, pathlib, stat, subprocess
+        assert os.geteuid() == 0, 'Administrative root SSH is required'
+        def effective(spec):
+            out = subprocess.check_output(['/usr/sbin/sshd', '-T', '-C', spec],
+                                          text=True, timeout=10)
+            return dict(line.split(' ', 1) for line in out.splitlines())
+        # Evaluate Match blocks for root connections from two different client
+        # addresses; a connection-specific override (for example 'Match User
+        # root' or 'Match Address') changes one of these results.
+        configs = [effective(spec) for spec in ['user=root,host=localhost,addr=127.0.0.1',
+                                                'user=root,host=udm-certpush,addr=192.0.2.1']]
+        for settings in configs:
+            assert settings['authorizedkeysfile'].split() == ['.ssh/authorized_keys', '.ssh/authorized_keys2'], 'Nonstandard SSH key sources need explicit review'
+            assert settings['authorizedkeyscommand'] == 'none', 'External key authorization needs explicit review'
+        assert configs[0] == configs[1], 'Connection-specific SSH key-source overrides need explicit review'
+        # No effective check can enumerate every permitted client address, so
+        # reject key-source overrides anywhere in the configuration, including
+        # included files: with no AuthorizedKeysFile/AuthorizedKeysCommand
+        # directive anywhere, sshd uses the standard sources for every
+        # connection.
+        import glob
+        ssh_dir = pathlib.Path('/etc/ssh')
+        scanned = set()
+        def scan_config(path, depth=0):
+            if path in scanned or depth > 16:
+                return
+            scanned.add(path)
+            for raw in path.read_text(errors='replace').splitlines():
+                line = raw.split('#', 1)[0].strip()
+                if not line:
+                    continue
+                parts = line.split(None, 1)
+                token = parts[0].lower()
+                if token in ('authorizedkeysfile', 'authorizedkeyscommand'):
+                    raise AssertionError(f'Authorization-source override needs explicit review: {line} ({path})')
+                if token == 'include' and len(parts) > 1:
+                    for pattern in parts[1].split():
+                        target = pathlib.Path(pattern)
+                        if not target.is_absolute():
+                            target = ssh_dir / target
+                        for included in sorted(glob.glob(str(target))):
+                            scan_config(pathlib.Path(included), depth + 1)
+        scan_config(ssh_dir / 'sshd_config')
+        for name in ['/usr/bin/python3', '/usr/bin/openssl', '/bin/systemctl']:
+            p = pathlib.Path(name).resolve(strict=True)
+            assert os.access(p, os.X_OK)
+        # Paths the installer needs must exist now; /data/certpush is created
+        # below and must not be required yet.
+        for name in ['/data/unifi-core/config', '/root/.ssh']:
+            assert pathlib.Path(name).exists() or pathlib.Path(name).is_symlink(), f'{name} must exist'
+        for name in ['/data/certpush', '/data/unifi-core/config', '/root/.ssh']:
+            p = pathlib.Path(name)
+            for x in [p, *p.parents]:
+                if x.exists() or x.is_symlink():
+                    s = x.lstat()
+                    assert stat.S_ISDIR(s.st_mode) and s.st_uid == 0 and not s.st_mode & 0o022
+        for name in ['/data/certpush/install-cert', '/data/certpush/hostname']:
+            p = pathlib.Path(name)
+            if p.exists() or p.is_symlink():
+                s = p.lstat()
+                assert stat.S_ISREG(s.st_mode) and s.st_uid == 0 and not s.st_mode & 0o022 and s.st_nlink == 1
+  changed_when: false
+  check_mode: false
+
+- name: Create the root-only installer directory
+  ansible.builtin.file:
+    path: /data/certpush
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+
+- name: Install the forced command
+  ansible.builtin.copy:
+    src: install-cert
+    dest: /data/certpush/install-cert
+    owner: root
+    group: root
+    mode: '0700'
+
+- name: Pin the hostname outside client control
+  ansible.builtin.copy:
+    content: "{{ udm_certpush_hostname }}\n"
+    dest: /data/certpush/hostname
+    owner: root
+    group: root
+    mode: '0600'
+
+- name: Restrict the push key and preserve the existing administrative key
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -c
+      - "{{ lookup('ansible.builtin.file', role_path + '/files/configure-key') }}"
+    stdin: "{{ {'admin_key': udm_certpush_admin_public_key, 'push_key': udm_certpush_public_key} | to_json }}"
+    stdin_add_newline: false
+  register: udm_key_setup
+  changed_when: udm_key_setup.rc == 0 and (udm_key_setup.stdout | from_json).changed
+  no_log: true

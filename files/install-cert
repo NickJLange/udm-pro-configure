@@ -1,0 +1,281 @@
+#!/usr/bin/python3 -I
+"""Forced SSH command: accept one certificate/key JSON payload, never commands."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+CONFIG_DIR = Path("/data/certpush")
+CERT_DIR = Path("/data/unifi-core/config")
+CA_FILE = Path("/etc/ssl/certs/ca-certificates.crt")
+OPENSSL = "/usr/bin/openssl"
+SYSTEMCTL = "/bin/systemctl"
+MAX_PAYLOAD = 256 * 1024
+READY_TIMEOUT = 60
+READY_INTERVAL = 1
+TLS_PORT = 443
+NAMES = ("unifi-core.crt", "unifi-core-direct.crt", "unifi-core.key", "unifi-core-direct.key")
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"}
+
+
+def trusted_directory(path):
+    for directory in (path, *path.parents):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("unsafe directory")
+
+
+def regular_file(path, optional=False):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if optional:
+            return False
+        raise
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or info.st_nlink != 1:
+        raise ValueError("unsafe file")
+    return True
+
+
+def command(args, data=None, timeout=15, include_stderr=False):
+    # Never return stderr to callers that echo it: OpenSSL diagnostics can
+    # include untrusted input. Callers that only search it may ask for it.
+    result = subprocess.run(args, input=data, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE if include_stderr else subprocess.DEVNULL,
+                            env=ENV, timeout=timeout)
+    if result.returncode:
+        raise ValueError("validation or service command failed")
+    return result.stdout if not include_stderr else result.stdout + result.stderr
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate field")
+        result[key] = value
+    return result
+
+
+def interrupted(signum, frame):
+    raise RuntimeError("operation interrupted")
+
+
+def read_payload():
+    signal.signal(signal.SIGALRM, interrupted)
+    signal.alarm(30)
+    try:
+        raw = sys.stdin.buffer.read(MAX_PAYLOAD + 1)
+    finally:
+        signal.alarm(0)
+    if len(raw) > MAX_PAYLOAD:
+        raise ValueError("payload too large")
+    payload = json.loads(raw, object_pairs_hook=unique_object)
+    if not isinstance(payload, dict) or set(payload) != {"certificate", "private_key"}:
+        raise ValueError("unexpected payload fields")
+    if not all(isinstance(value, str) and value for value in payload.values()):
+        raise ValueError("invalid PEM payload")
+    if "ENCRYPTED" in payload["private_key"]:
+        raise ValueError("encrypted keys are not accepted")
+    return payload
+
+
+def stage_file(path, content):
+    with path.open("xb") as stream:
+        stream.write(content)
+        stream.flush()
+        os.fchmod(stream.fileno(), 0o644)
+        os.fsync(stream.fileno())
+
+
+def ready(certificate, hostname):
+    expected = command([OPENSSL, "x509", "-outform", "DER"], certificate)
+    context = ssl.create_default_context(cafile=str(CA_FILE))
+    deadline = time.monotonic() + READY_TIMEOUT
+    while True:
+        try:
+            command([SYSTEMCTL, "is-active", "--quiet", "unifi-core"])
+            with socket.create_connection(("127.0.0.1", TLS_PORT), timeout=2) as connection:
+                with context.wrap_socket(connection, server_hostname=hostname) as tls:
+                    if tls.getpeercert(binary_form=True) != expected:
+                        raise ValueError("service is serving a different certificate")
+            return
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            if time.monotonic() >= deadline:
+                raise ValueError("service TLS did not become ready") from None
+            time.sleep(READY_INTERVAL)
+
+
+def restart(certificate, hostname):
+    command([SYSTEMCTL, "restart", "unifi-core"], timeout=90)
+    ready(certificate, hostname)
+
+
+def install(payload):
+    trusted_directory(CERT_DIR)
+    regular_file(CONFIG_DIR / "hostname")
+    hostname = (CONFIG_DIR / "hostname").read_text().strip()
+    if not hostname or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-" for c in hostname):
+        raise ValueError("invalid configured hostname")
+    old = {name: (CERT_DIR / name).read_bytes() if regular_file(CERT_DIR / name, optional=True)
+           else None for name in NAMES}
+    with tempfile.TemporaryDirectory(prefix=".certpush-", dir=CONFIG_DIR) as temp:
+        crt = Path(temp) / "certificate.pem"
+        key = Path(temp) / "private-key.pem"
+        crt.write_text(payload["certificate"])
+        key.write_text(payload["private_key"])
+        key.chmod(0o600)
+        # Full chain, validity, server purpose and hostname are checked against
+        # device trust; the client cannot nominate a CA or bypass validation.
+        command([OPENSSL, "verify", "-CAfile", str(CA_FILE), "-untrusted", str(crt),
+                 "-purpose", "sslserver", "-verify_hostname", hostname, str(crt)])
+        cert_public = command([OPENSSL, "x509", "-in", str(crt), "-noout", "-pubkey"])
+        cert_public = command([OPENSSL, "pkey", "-pubin", "-outform", "DER"], cert_public)
+        checked = command([OPENSSL, "pkey", "-check", "-noout", "-in", str(key), "-passin", "pass:"],
+                          include_stderr=True)
+        # OpenSSL 1.1.1 reports an invalid key on stderr and still exits zero;
+        # require the positive check result, not just a clean exit status.
+        if b"Key is valid" not in checked:
+            raise ValueError("private key parameters are invalid")
+        key_public = command([OPENSSL, "pkey", "-in", str(key), "-passin", "pass:",
+                              "-pubout", "-outform", "DER"])
+        if cert_public != key_public:
+            raise ValueError("certificate and key do not match")
+        contents = {name: payload["private_key" if name.endswith(".key") else "certificate"].encode()
+                    for name in NAMES}
+        if contents == old:
+            ready(contents[NAMES[0]], hostname)
+            return False
+        # Defer handled termination signals for the whole rotation: between any
+        # two file changes or restores a delivered signal must not abort the
+        # sequence, and the recovery summary must always be reported. A
+        # process-directed signal can be delivered to any thread, so masking
+        # the main thread is not enough — the deferring handler records without
+        # raising, and the previous handlers return afterwards. An abort before
+        # any file change is safe, so only the mutation phase is covered.
+        rotation_signals = [signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT]
+        deferred = []
+        def defer_signal(signum, frame):
+            deferred.append(signum)
+        previous_handlers = {}
+        for sig in rotation_signals:
+            try:
+                previous_handlers[sig] = signal.signal(sig, defer_signal)
+            except (OSError, ValueError):
+                pass
+        try:
+            backup = CERT_DIR / "backup"
+            if not backup.exists() and not backup.is_symlink():
+                backup.mkdir(mode=0o700)
+            trusted_directory(backup)
+            # Allocate and fsync every replacement, backup and rollback copy before
+            # touching live files. Recovery needs only same-filesystem renames.
+            with tempfile.TemporaryDirectory(prefix=".certpush-", dir=CERT_DIR) as staging:
+                staging = Path(staging)
+                for name, content in contents.items():
+                    stage_file(staging / name, content)
+                for name, content in old.items():
+                    regular_file(backup / name, optional=True)
+                    if content is not None:
+                        stage_file(staging / ("restore-" + name), content)
+                        stage_file(staging / ("backup-" + name), content)
+                # Publish the backup as one step: if any rename fails, restore the
+                # previous backup entries before failing, so backup/ stays whole.
+                prior_backup = {}
+                for name in old:
+                    try:
+                        prior_backup[name] = (backup / name).read_bytes()
+                    except FileNotFoundError:
+                        prior_backup[name] = None
+                try:
+                    for name, content in old.items():
+                        if content is not None:
+                            os.replace(staging / ("backup-" + name), backup / name)
+                        else:
+                            (backup / name).unlink(missing_ok=True)
+                except Exception as failure:
+                    backup_restored = True
+                    for name, prior in prior_backup.items():
+                        try:
+                            if prior is None:
+                                (backup / name).unlink(missing_ok=True)
+                            else:
+                                stage_file(staging / ("prior-" + name), prior)
+                                os.replace(staging / ("prior-" + name), backup / name)
+                        except Exception:
+                            backup_restored = False
+                    if not backup_restored:
+                        raise RuntimeError(
+                            "rotation failed; backup publication failed and the previous backup could not be fully restored") from failure
+                    raise
+                try:
+                    for name in NAMES:
+                        os.replace(staging / name, CERT_DIR / name)
+                    restart(contents[NAMES[0]], hostname)
+                    if any((CERT_DIR / name).read_bytes() != content for name, content in contents.items()):
+                        raise ValueError("installed files changed unexpectedly")
+                except Exception:
+                    recovered = True
+                    # Attempt every restore even if one fails; report incomplete
+                    # recovery. Signals are blocked for the whole rotation, so a
+                    # termination signal cannot abort this loop midway.
+                    for name, content in old.items():
+                        try:
+                            if content is None:
+                                (CERT_DIR / name).unlink(missing_ok=True)
+                            else:
+                                os.replace(staging / ("restore-" + name), CERT_DIR / name)
+                        except Exception:
+                            recovered = False
+                    try:
+                        restart(old[NAMES[0]], hostname)
+                    except Exception:
+                        recovered = False
+                    if not recovered:
+                        raise RuntimeError("rotation failed; recovery incomplete") from None
+                    raise RuntimeError("rotation failed; previous files and service restored") from None
+        finally:
+            for sig, handler in previous_handlers.items():
+                try:
+                    signal.signal(sig, handler)
+                except (OSError, ValueError):
+                    pass
+    return True
+
+
+def main():
+    os.umask(0o077)
+    try:
+        if os.geteuid() != 0 or len(sys.argv) > 1 or os.environ.get("SSH_ORIGINAL_COMMAND") != "install-cert":
+            raise ValueError("only the install-cert operation is allowed")
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, interrupted)
+        trusted_directory(CONFIG_DIR)
+        lock_path = CONFIG_DIR / "install.lock"
+        regular_file(lock_path, optional=True)
+        fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            changed = install(read_payload())
+        print(json.dumps({"changed": changed}))
+        return 0
+    except Exception as error:
+        # Only our fixed recovery summaries may reach logs, never exception text
+        # from parsing, files, commands, or client-supplied PEM data.
+        if isinstance(error, RuntimeError) and str(error).startswith("rotation failed;"):
+            print(str(error), file=sys.stderr)
+        else:
+            print("certificate installation rejected or failed", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
