@@ -6,6 +6,9 @@
   become: false
   vars:
     ansible_python_interpreter: "{{ cert_mgmt_venv_path }}/bin/python3"
+    # Expanded once so both the preflight and the SSH argv see the same path;
+    # command argv does not perform shell tilde expansion.
+    certpush_key_file: "{{ udm_certpush_private_key_file | expanduser }}"
   block:
     - name: Require the dedicated push identity
       ansible.builtin.assert:
@@ -20,7 +23,7 @@
     - name: Require the push key file to exist on the controller
       ansible.builtin.assert:
         that:
-          - (udm_certpush_private_key_file | expanduser) is file
+          - (certpush_key_file) is file
         fail_msg: >-
           The push key file must exist: OpenSSH drops a nonexistent -i file and
           falls back to default identities, which could authenticate as the
@@ -66,7 +69,7 @@
           - -o
           - "StrictHostKeyChecking={{ 'yes' if udm_certpush_host_key_checking | bool else 'no' }}"
           - -i
-          - "{{ udm_certpush_private_key_file }}"
+          - "{{ certpush_key_file }}"
           - -p
           - "{{ hostvars[inventory_hostname].ansible_port | default(hostvars[inventory_hostname].ansible_ssh_port | default(22)) | string }}"
           - "root@{{ hostvars[inventory_hostname].ansible_host | default(hostvars[inventory_hostname].ansible_ssh_host | default(inventory_hostname)) }}"
