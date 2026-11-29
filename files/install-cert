@@ -143,7 +143,7 @@ def install(payload):
                           include_stderr=True)
         # OpenSSL 1.1.1 reports an invalid key on stderr and still exits zero;
         # require the positive check result, not just a clean exit status.
-        if b"Key is invalid" in checked:
+        if b"Key is valid" not in checked:
             raise ValueError("private key parameters are invalid")
         key_public = command([OPENSSL, "pkey", "-in", str(key), "-passin", "pass:",
                               "-pubout", "-outform", "DER"])
